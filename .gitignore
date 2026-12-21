@@ -1,0 +1,11 @@
+/target
+/build
+/dist
+/two_cars_highscore.txt
+/two_cars_save.txt
+*.apk
+*.aab
+*.idsig
+*.keystore
+.DS_Store
+Thumbs.db

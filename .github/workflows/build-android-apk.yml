@@ -1,0 +1,161 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: ["main", "master"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run headless game & storage unit tests
+        run: |
+          rustc --edition 2021 --test src/game.rs -o /tmp/test_game
+          /tmp/test_game
+          rustc --edition 2021 --test src/storage.rs -o /tmp/test_storage
+          /tmp/test_storage
+
+  build-apk:
+    name: Build & Sign Android APK
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      COMPILE_SDK: "34"
+      BUILD_TOOLS: "34.0.0"
+      NDK_VERSION: "26.3.11579264"
+      APK_NAME: "TwoCars-android.apk"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Rust (Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Install Android SDK & NDK components
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ERROR: ANDROID_HOME is not set on runner"
+            exit 1
+          fi
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install \
+            "platforms;android-${COMPILE_SDK}" \
+            "build-tools;${BUILD_TOOLS}" \
+            "ndk;${NDK_VERSION}"
+          echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Compile Rust native libraries (arm64-v8a & armeabi-v7a)
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -o build/apk_staging/lib \
+            build --release --lib
+
+      - name: Package, align, and sign APK
+        run: |
+          set -euo pipefail
+          BT="$SDK_ROOT/build-tools/${BUILD_TOOLS}"
+          ANDROID_JAR="$SDK_ROOT/platforms/android-${COMPILE_SDK}/android.jar"
+          WORK="build/apk_work"
+          STAGE="build/apk_staging"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/gen" "$WORK/classes" "$WORK/dex" "$WORK/res_zip" "dist"
+
+          # 1. Compile Android launcher icons & resources
+          "$BT/aapt2" compile --dir android_res -o "$WORK/res_zip/res.zip"
+
+          # 2. Link manifest + resources into base unsigned APK and generate R.java
+          "$BT/aapt2" link \
+            -o "$WORK/base.apk" \
+            -I "$ANDROID_JAR" \
+            --manifest android/AndroidManifest.xml \
+            --java "$WORK/gen" \
+            --auto-add-overlay \
+            "$WORK/res_zip/res.zip"
+
+          # 3. Compile miniquad Java glue + generated R.java
+          mapfile -t JAVA_FILES < <(find android/java "$WORK/gen" -name "*.java")
+          javac -source 1.8 -target 1.8 -Xlint:-options -cp "$ANDROID_JAR" -d "$WORK/classes" "${JAVA_FILES[@]}"
+
+          # 4. Convert JVM bytecode to DEX
+          mapfile -t CLASS_FILES < <(find "$WORK/classes" -name "*.class")
+          "$BT/d8" --lib "$ANDROID_JAR" --min-api 21 --output "$WORK/dex" "${CLASS_FILES[@]}"
+
+          # 5. Assemble APK with classes.dex and Rust .so libraries
+          cp "$WORK/dex/classes.dex" "$STAGE/classes.dex"
+          cp "$WORK/base.apk" "$WORK/assembled.apk"
+          (
+            cd "$STAGE"
+            zip -u -r "../apk_work/assembled.apk" classes.dex lib/
+          )
+
+          # 6. Zipalign APK
+          "$BT/zipalign" -f -p 4 "$WORK/assembled.apk" "$WORK/aligned.apk"
+
+          # 7. Sign APK (debug keystore so any Android device can sideload it directly)
+          keytool -genkeypair -v \
+            -keystore "$WORK/debug.keystore" \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Two Cars,O=TwoCars,C=US"
+
+          "$BT/apksigner" sign \
+            --ks "$WORK/debug.keystore" \
+            --ks-pass pass:android \
+            --ks-key-alias androiddebugkey \
+            --key-pass pass:android \
+            --out "dist/${APK_NAME}" \
+            "$WORK/aligned.apk"
+
+          # 8. Verify APK signature & inspect contents
+          "$BT/apksigner" verify --verbose "dist/${APK_NAME}"
+          ls -lh "dist/${APK_NAME}"
+          unzip -l "dist/${APK_NAME}"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TwoCars-android-apk
+          path: dist/${{ env.APK_NAME }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ env.APK_NAME }}
+          generate_release_notes: true

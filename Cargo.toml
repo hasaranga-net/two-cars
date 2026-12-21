@@ -1,0 +1,45 @@
+[package]
+name = "two_cars"
+version = "0.1.0"
+edition = "2021"
+authors = ["Two Cars Dev"]
+description = "Fast-paced dual-lane Two Cars arcade game written in Rust for Android and Desktop"
+
+[lib]
+name = "two_cars"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "two_cars"
+path = "src/main.rs"
+
+[dependencies]
+macroquad = { version = "0.4.16", features = ["audio"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+[package.metadata.android]
+package_name = "com.twocars.game"
+label = "Two Cars"
+android_version = 34
+min_sdk_version = 21
+target_sdk_version = 34
+fullscreen = true
+opengles_version_major = 2
+opengles_version_minor = 0
+build_targets = [
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+]
+res = "android_res"
+icon = "@mipmap/ic_launcher"
+version_code = 1
+version_name = "0.1.0"
+
+[package.metadata.android.activity_attributes]
+"android:screenOrientation" = "portrait"
+"android:exported" = "true"
